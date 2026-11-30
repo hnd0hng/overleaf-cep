@@ -4,6 +4,7 @@ import { callbackify } from 'node:util'
 import logger from '@overleaf/logger'
 import metrics from '@overleaf/metrics'
 import Path from 'node:path'
+import Modules from '../../infrastructure/Modules.mjs'
 import { fetchNothing } from '@overleaf/fetch-utils'
 import settings from '@overleaf/settings'
 import CollaboratorsGetterModule from '../Collaborators/CollaboratorsGetter.mjs'
@@ -15,6 +16,12 @@ const { promises: CollaboratorsGetter } = CollaboratorsGetterModule
 const { ObjectId } = mongodb
 
 const tpdsUrl = _.get(settings, ['apis', 'thirdPartyDataStore', 'url'])
+
+// Project names "." and ".." are valid, but the Dropbox paths built below
+// would collapse them onto the parent folder, so such projects are not synced.
+function isUnsyncableProjectName(projectName) {
+  return projectName === '.' || projectName === '..'
+}
 
 async function addDoc(params) {
   metrics.inc('tpds.add-doc')
@@ -48,6 +55,7 @@ async function addEntity(params) {
     entityId,
     entityType,
   } = params
+  if (isUnsyncableProjectName(projectName)) return
 
   const projectUserIds = await getProjectUsersIds(projectId)
 
@@ -126,6 +134,7 @@ async function deleteEntity(params) {
     entityType,
     subtreeEntityIds,
   } = params
+  if (isUnsyncableProjectName(projectName)) return
 
   const projectUserIds = await getProjectUsersIds(projectId)
 
@@ -153,6 +162,7 @@ async function createProject(params) {
   if (!tpdsUrl) return // Overleaf Community Edition/Server Pro
 
   const { projectId, projectName, userId } = params
+  if (isUnsyncableProjectName(projectName)) return
 
   const job = {
     method: 'post',
@@ -192,6 +202,11 @@ async function enqueue(group, method, job) {
 }
 
 async function getProjectUsersIds(projectId) {
+  if (settings.nextcloudSync) {
+    Modules.promises.hooks.fire('projectContentChangedForSync', projectId).catch(err => {
+      logger.warn({ err, projectId }, 'could not queue Nextcloud synchronization')
+    })
+  }
   // get list of all user ids with access to project. project owner
   // will always be the first entry in the list.
   const userIds = await CollaboratorsGetter.getInvitedMemberIds(projectId)
@@ -212,6 +227,12 @@ async function getProjectUsersIds(projectId) {
 async function moveEntity(params) {
   metrics.inc('tpds.move-entity')
   const { projectId, rev, entityId, entityType, folderId } = params
+  if (
+    isUnsyncableProjectName(params.projectName) ||
+    isUnsyncableProjectName(params.newProjectName)
+  ) {
+    return
+  }
 
   const projectUserIds = await getProjectUsersIds(projectId)
   const { endPath, startPath } = buildMovePaths(params)
